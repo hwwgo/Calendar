@@ -14,17 +14,35 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android platform & build-tools
+      - name: Prepare Android SDK
         run: |
-          sdkmanager "platforms;android-34" "build-tools;34.0.0" "cmdline-tools;latest"
+          # GitHub 托管 runner 已自带 Android SDK，直接使用，不再调用 setup-android：
+          # 它默认安装已下架的 legacy "tools" 包，会报 Failed to find package 'tools'。
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK" ]; then
+            echo "未找到预装 Android SDK: $SDK"
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          if [ ! -f "$SDK/platforms/android-34/android.jar" ] || [ ! -d "$SDK/build-tools/34.0.0" ]; then
+            SDKM="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)"
+            if [ -z "$SDKM" ]; then
+              curl -fsSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+              unzip -q /tmp/cmdtools.zip -d "$SDK/cmdline-tools"
+              mkdir -p "$SDK/cmdline-tools/latest"
+              mv "$SDK/cmdline-tools/cmdline-tools"/* "$SDK/cmdline-tools/latest/"
+              SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+            fi
+            yes | "$SDKM" --sdk_root="$SDK" --licenses > /dev/null || true
+            "$SDKM" --sdk_root="$SDK" "platforms;android-34" "build-tools;34.0.0"
+          fi
+          ls "$SDK/platforms/android-34/android.jar" "$SDK/build-tools/34.0.0/aapt2"
 
       - name: Build debug APK
         run: |
@@ -35,4 +53,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: qingli-debug-apk
-          path: "**/青历-debug.apk"
+          path: "青历-debug.apk"
