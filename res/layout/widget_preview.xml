@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 只用于「小部件」选择器里的预览：桌面上的组件本身没有底板 -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_picker_bg">
+
+    <include layout="@layout/widget_main" />
+</FrameLayout>
