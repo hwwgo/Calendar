@@ -59,7 +59,6 @@ public class MainActivity extends Activity implements MonthView.Listener {
     private View topTitleBox, topRightBox;
     private View topBarView;
     private TextView topAlmToday;
-    private boolean almAnimating;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -98,7 +97,6 @@ public class MainActivity extends Activity implements MonthView.Listener {
         body = new FrameLayout(this);
         pageCal = buildCalendarPage();
         pageAlm = PageAlmanac.build(this);
-        installDaySwipe(pageAlm);
         pageWx = PageWeather.build(this);
         pageMe = PageProfile.build(this);
         body.addView(pageCal);
@@ -824,12 +822,9 @@ public class MainActivity extends Activity implements MonthView.Listener {
         pageMe.setVisibility(t == TAB_ME ? View.VISIBLE : View.GONE);
         if (t == TAB_CAL) pageCal.requestLayout();
         if (t == TAB_ALM) pageAlm.scrollTo(0, 0);
-        if (t != TAB_ALM) {
-            // 离开黄历页时把滑动残留的位移清掉，回来仍是正位
-            pageAlm.animate().cancel();
-            pageAlm.setTranslationX(0f);
-            pageAlm.setAlpha(1f);
-            almAnimating = false;
+        if (t != TAB_ALM && pageAlm instanceof PageAlmanac.PagerScroll) {
+            // 离开黄历页时中止未完成的横滑动画，回来仍是正位
+            ((PageAlmanac.PagerScroll) pageAlm).cancelMotion();
         }
 
         for (int i = 0; i < 4; i++) {
@@ -915,38 +910,9 @@ public class MainActivity extends Activity implements MonthView.Listener {
         return ymd[0] >= 1901 && ymd[0] <= 2099;
     }
 
-    /** 黄历页翻一天：旧内容沿滑动方向滑出，新内容从另一侧滑入 */
-    public void shiftDay(final int delta) {
-        if (almAnimating || !canShiftDay(delta)) return;
-        almAnimating = true;
-        pageAlm.animate().cancel();
-        float w = pageWidth();
-        float out = pageAlm.getTranslationX() + (delta > 0 ? -w : w) * 0.45f;
-        pageAlm.animate().translationX(out).alpha(0f).setDuration(130)
-                .withEndAction(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (isFinishing()) {
-                            almAnimating = false;
-                            return;
-                        }
-                        applyDay(delta);
-                        pageAlm.setTranslationX(delta > 0 ? pageWidth() * 0.45f
-                                : -pageWidth() * 0.45f);
-                        pageAlm.animate().translationX(0f).alpha(1f).setDuration(190)
-                                .withEndAction(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        almAnimating = false;
-                                    }
-                                }).start();
-                    }
-                }).start();
-    }
-
-    private float pageWidth() {
-        float w = pageAlm.getWidth();
-        return w > 0 ? w : getResources().getDisplayMetrics().widthPixels;
+    /** 黄历页横滑落位后：由 PagerScroll 调用，切到相邻一天并重绘 */
+    public void applyDayFromPager(int delta) {
+        applyDay(delta);
     }
 
     private void applyDay(int delta) {
@@ -957,71 +923,6 @@ public class MainActivity extends Activity implements MonthView.Listener {
         monthView.setMonth(selY, selM);
         refresh();
         pageAlm.scrollTo(0, 0);
-    }
-
-    /** 黄历页左右滑动：跟手位移，松手过半或甩一下即翻页 */
-    private void installDaySwipe(final ScrollView s) {
-        final float den = getResources().getDisplayMetrics().density;
-        s.setOnTouchListener(new View.OnTouchListener() {
-            private float x0, y0, lastX;
-            private long lastT;
-            private boolean horizontal, decided;
-
-            @Override
-            public boolean onTouch(View v, MotionEvent e) {
-                switch (e.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        x0 = lastX = e.getX();
-                        y0 = e.getY();
-                        lastT = e.getEventTime();
-                        horizontal = false;
-                        decided = false;
-                        if (!almAnimating) s.animate().cancel();
-                        return false;
-                    case MotionEvent.ACTION_MOVE: {
-                        if (!decided) {
-                            float dx = e.getX() - x0;
-                            float dy = e.getY() - y0;
-                            if (Math.abs(dx) > 10 * den && Math.abs(dx) > Math.abs(dy) * 1.3f) {
-                                horizontal = true;
-                                decided = true;
-                            } else if (Math.abs(dy) > 10 * den) {
-                                decided = true;   // 竖向滚动，交给 ScrollView
-                            }
-                        }
-                        if (horizontal) {
-                            float dx = e.getX() - x0;
-                            s.setTranslationX(dx * 0.42f);
-                            s.setAlpha(1f - Math.min(0.3f, Math.abs(dx) / (pageWidth() * 1.8f)));
-                            lastX = e.getX();
-                            lastT = e.getEventTime();
-                            return true;
-                        }
-                        return false;
-                    }
-                    case MotionEvent.ACTION_CANCEL:
-                        if (!horizontal) return false;
-                        horizontal = false;
-                        s.animate().translationX(0f).alpha(1f).setDuration(150).start();
-                        return true;
-                    case MotionEvent.ACTION_UP: {
-                        if (!horizontal) return false;
-                        horizontal = false;
-                        float dx = e.getX() - x0;
-                        float vx = (e.getX() - lastX) / Math.max(1f, e.getEventTime() - lastT);
-                        boolean flip = Math.abs(dx) > pageWidth() * 0.16f
-                                || (Math.abs(dx) > 22 * den && Math.abs(vx) > 0.45f);
-                        if (flip && canShiftDay(dx < 0 ? 1 : -1)) {
-                            shiftDay(dx < 0 ? 1 : -1);   // 左滑看明天，右滑看昨天
-                        } else {
-                            s.animate().translationX(0f).alpha(1f).setDuration(150).start();
-                        }
-                        return true;
-                    }
-                }
-                return false;
-            }
-        });
     }
 
     public void showEventEditor(EventItem item) {

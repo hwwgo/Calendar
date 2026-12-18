@@ -1,7 +1,11 @@
 package com.qingli.calendar;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.app.Dialog;
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
@@ -9,8 +13,10 @@ import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -34,14 +40,27 @@ public final class PageAlmanac {
     }
 
     public static ScrollView build(MainActivity a) {
-        ScrollView s = new ScrollView(a);
-        s.setBackgroundColor(0xFFFFFFFF);
-        s.setFillViewport(false);
+        PagerScroll s = new PagerScroll(a);
         LinearLayout c = Ui.column(a);
         c.setBackgroundColor(0xFFFFFFFF);
         s.addView(c, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return s;
+    }
+
+    /** 按指定日期渲染黄历内容（用于生成相邻一天的滑动预览），不改动当前选中日期 */
+    public static void renderFor(MainActivity a, ScrollView s, int y, int m, int d) {
+        int oy = a.selY, om = a.selM, od = a.selD;
+        a.selY = y;
+        a.selM = m;
+        a.selD = d;
+        try {
+            render(a, s);
+        } finally {
+            a.selY = oy;
+            a.selM = om;
+            a.selD = od;
+        }
     }
 
     public static void render(MainActivity a, ScrollView s) {
@@ -104,6 +123,357 @@ public final class PageAlmanac {
         TextView foot = Ui.tv(a, "黄历内容依据传统历法推算，仅供文化参考", 10.5f, 0xFFADB0B4);
         foot.setGravity(Gravity.CENTER);
         c.addView(foot, topMargin(a, 10));
+    }
+
+
+    /* ==================== 左右滑动翻一天（仿日历宫格动画） ==================== */
+
+    /**
+     * 黄历页容器：横向拖动时当天内容跟手移动并淡出，相邻一天从另一侧跟进来淡入；
+     * 松手过半或轻甩即翻页，否则回弹。在 dispatchTouchEvent 层拦截，孩子控件（按钮等）也不会吞掉横滑。
+     */
+    public static class PagerScroll extends ScrollView {
+        private final MainActivity act;
+        private final Paint bmpPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+
+        private float downX, downY, lastMoveX;
+        private long lastMoveT;
+        private float dragX;
+        private float curAlpha = 1f;
+        private float inAlpha = 0f;
+        private int dir;             // +1 下一天（向左拖），-1 上一天
+        private boolean dragging;    // 正在跟手
+        private boolean blocked;     // 到达 1901~2099 边界
+        private boolean settling;    // 松手后的翻页/回弹动画中
+        private int lock;            // 0 未定 / 1 竖向滚动 / 2 横向翻页
+        private Bitmap neighbor;     // 相邻一天的离屏快照
+        private ValueAnimator anim;
+        private int pendingCommit;   // 翻页动画进行中要落位的方向，0 表示回弹中
+
+        PagerScroll(MainActivity a) {
+            super(a);
+            act = a;
+            setBackgroundColor(0xFFFFFFFF);
+            setFillViewport(false);
+            setVerticalScrollBarEnabled(false);
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent ev) {
+            int action = ev.getActionMasked();
+            if (settling) {
+                if (action == MotionEvent.ACTION_DOWN) {
+                    /* 像日历宫格一样：上一次翻页/回弹还没结束又按下，立刻把它落位，
+                       直接开始新手势，连续快速滑动不会被吞掉 */
+                    finishSettlingAtOnce();
+                } else if (anim == null) {   // 兜底自愈，绝不留在动画中无法滑动
+                    settling = false;
+                    clearTransform();
+                    recycleNeighbor();
+                } else {
+                    return true;
+                }
+            }
+            switch (action) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = lastMoveX = ev.getX();
+                    downY = ev.getY();
+                    lastMoveT = ev.getEventTime();
+                    dragX = 0f;
+                    dir = 0;
+                    dragging = false;
+                    blocked = false;
+                    lock = 0;
+                    clearTransform();
+                    return super.dispatchTouchEvent(ev);
+
+                case MotionEvent.ACTION_MOVE: {
+                    if (dragging) {
+                        lastMoveX = ev.getX();
+                        lastMoveT = ev.getEventTime();
+                        applyDrag(ev.getX() - downX);
+                        return true;
+                    }
+                    if (lock == 1) return super.dispatchTouchEvent(ev);
+                    float dx = ev.getX() - downX;
+                    float dy = ev.getY() - downY;
+                    float slop = 8f * getResources().getDisplayMetrics().density;
+                    if (Math.abs(dx) > slop && Math.abs(dx) > Math.abs(dy) * 1.15f) {
+                        lock = 2;
+                        cancelChild(ev);
+                        startDrag(dx);
+                        return true;
+                    }
+                    if (Math.abs(dy) > slop) lock = 1;
+                    return super.dispatchTouchEvent(ev);
+                }
+
+                case MotionEvent.ACTION_UP:
+                    if (dragging) {
+                        finishDrag(ev);
+                        return true;
+                    }
+                    if (lock == 1) lock = 0;
+                    return super.dispatchTouchEvent(ev);
+
+                case MotionEvent.ACTION_CANCEL:
+                    if (dragging) {
+                        dragging = false;
+                        if (blocked) finishBlocked();
+                        else settleBack();
+                        return true;
+                    }
+                    lock = 0;
+                    return super.dispatchTouchEvent(ev);
+            }
+            return super.dispatchTouchEvent(ev);
+        }
+
+        /** 立刻结束未完成的翻页/回弹动画：翻页直接落位，回弹直接归位 */
+        private void finishSettlingAtOnce() {
+            ValueAnimator a = anim;
+            anim = null;
+            if (a != null) a.cancel();
+            int d = pendingCommit;
+            pendingCommit = 0;
+            settling = false;
+            dragging = false;
+            blocked = false;
+            lock = 0;
+            dir = 0;
+            if (d != 0 && act.canShiftDay(d)) act.applyDayFromPager(d);
+            clearTransform();
+            recycleNeighbor();
+        }
+
+        /** 把触摸从子控件上取消，避免其点击/按压状态残留 */
+        private void cancelChild(MotionEvent ev) {
+            MotionEvent c = MotionEvent.obtain(ev);
+            c.setAction(MotionEvent.ACTION_CANCEL);
+            super.dispatchTouchEvent(c);
+            c.recycle();
+        }
+
+        private void startDrag(float dx) {
+            dir = dx < 0 ? 1 : -1;
+            dragging = true;
+            if (!act.canShiftDay(dir)) {
+                blocked = true;
+                dir = 0;
+                return;
+            }
+            recycleNeighbor();
+            neighbor = snapshotNeighbor(dir);
+            applyDrag(dx);
+        }
+
+        private void applyDrag(float dx) {
+            float w = Math.max(1f, getWidth());
+            float raw = blocked ? 0f : dx * 0.78f;
+            raw = Math.max(-w, Math.min(w, raw));
+            if (dir > 0) raw = Math.min(0f, raw);
+            else if (dir < 0) raw = Math.max(0f, raw);
+            setDrag(raw);
+        }
+
+        private void finishDrag(MotionEvent ev) {
+            dragging = false;
+            if (blocked) {
+                finishBlocked();
+                return;
+            }
+            float dx = ev.getX() - downX;
+            float vx = (ev.getX() - lastMoveX)
+                    / Math.max(1f, ev.getEventTime() - lastMoveT);
+            float w = Math.max(1f, getWidth());
+            float den = getResources().getDisplayMetrics().density;
+            boolean flip = Math.abs(dragX) > w * 0.16f
+                    || (Math.abs(dx) > 22f * den && Math.abs(vx) > 0.45f);
+            if (flip && act.canShiftDay(dir)) commit(dir);
+            else settleBack();
+        }
+
+        private void finishBlocked() {
+            blocked = false;
+            dir = 0;
+            lock = 0;
+            clearTransform();
+            recycleNeighbor();
+        }
+
+        private void setDrag(float x) {
+            dragX = x;
+            float w = Math.max(1f, getWidth());
+            float p = Math.min(1f, Math.abs(x) / w);
+            curAlpha = 1f - 0.30f * p;
+            float n = Math.min(1f, p / 0.5f);
+            inAlpha = n * n * (3f - 2f * n);     // smoothstep，与宫格切月一致
+            View content = getChildCount() > 0 ? getChildAt(0) : null;
+            if (content != null) {
+                content.setTranslationX(dragX);
+                content.setAlpha(curAlpha);
+            }
+            invalidate();
+        }
+
+        private void clearTransform() {
+            dragX = 0f;
+            curAlpha = 1f;
+            inAlpha = 0f;
+            View content = getChildCount() > 0 ? getChildAt(0) : null;
+            if (content != null) {
+                content.setTranslationX(0f);
+                content.setAlpha(1f);
+            }
+            invalidate();
+        }
+
+        private void settleBack() {
+            if (recycleIfIdle()) return;
+            pendingCommit = 0;
+            settling = true;
+            final ValueAnimator va = ValueAnimator.ofFloat(dragX, 0f);
+            va.setDuration(200);
+            va.setInterpolator(new DecelerateInterpolator());
+            va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                @Override
+                public void onAnimationUpdate(ValueAnimator a) {
+                    setDrag((Float) a.getAnimatedValue());
+                }
+            });
+            va.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator a) {
+                    if (anim != va) return;
+                    anim = null;
+                    settling = false;
+                    lock = 0;
+                    dir = 0;
+                    clearTransform();
+                    recycleNeighbor();
+                }
+            });
+            anim = va;
+            va.start();
+        }
+
+        private void commit(final int delta) {
+            pendingCommit = delta;
+            final float w = Math.max(1f, getWidth());
+            final float target = -delta * w;
+            float remain = Math.min(1f, Math.abs(target - dragX) / w);
+            long dur = 120 + (long) (170 * remain);
+            settling = true;
+            final ValueAnimator va = ValueAnimator.ofFloat(dragX, target);
+            va.setDuration(dur);
+            va.setInterpolator(new DecelerateInterpolator());
+            va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                @Override
+                public void onAnimationUpdate(ValueAnimator a) {
+                    setDrag((Float) a.getAnimatedValue());
+                }
+            });
+            va.addListener(new AnimatorListenerAdapter() {
+                private boolean cancelled;
+
+                @Override
+                public void onAnimationCancel(Animator a) {
+                    cancelled = true;
+                }
+
+                @Override
+                public void onAnimationEnd(Animator a) {
+                    if (cancelled || anim != va) return;
+                    anim = null;
+                    pendingCommit = 0;
+                    settling = false;
+                    dragging = false;
+                    lock = 0;
+                    dir = 0;
+                    act.applyDayFromPager(delta);   // 换到相邻一天并重绘整页
+                    clearTransform();
+                    recycleNeighbor();
+                }
+            });
+            anim = va;
+            va.start();
+        }
+
+        private boolean recycleIfIdle() {
+            if (Math.abs(dragX) < 0.5f) {
+                lock = 0;
+                dir = 0;
+                clearTransform();
+                recycleNeighbor();
+                return true;
+            }
+            return false;
+        }
+
+        /** 页面切走/离开时立刻中止横滑，避免残留位移或卡在半途 */
+        public void cancelMotion() {
+            ValueAnimator a = anim;
+            anim = null;
+            if (a != null) a.cancel();
+            settling = false;
+            dragging = false;
+            blocked = false;
+            pendingCommit = 0;
+            lock = 0;
+            dir = 0;
+            clearTransform();
+            recycleNeighbor();
+        }
+
+        private void recycleNeighbor() {
+            if (neighbor != null) {
+                neighbor.recycle();
+                neighbor = null;
+            }
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            cancelMotion();
+            super.onDetachedFromWindow();
+        }
+
+        /** 把相邻一天的黄历页渲染成离屏快照，拖动时从另一侧淡入 */
+        private Bitmap snapshotNeighbor(int delta) {
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return null;
+            try {
+                int[] ymd = Lunar.fromJDN(Lunar.toJDN(act.selY, act.selM, act.selD) + delta);
+                ScrollView tmp = new ScrollView(act);
+                tmp.setBackgroundColor(0xFFFFFFFF);
+                tmp.setFillViewport(false);
+                LinearLayout root = Ui.column(act);
+                root.setBackgroundColor(0xFFFFFFFF);
+                tmp.addView(root, new ScrollView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                renderFor(act, tmp, ymd[0], ymd[1], ymd[2]);
+                tmp.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
+                tmp.layout(0, 0, w, h);
+                Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                Canvas cv = new Canvas(bmp);
+                cv.drawColor(0xFFFFFFFF);
+                tmp.draw(cv);
+                return bmp;
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+
+        @Override
+        protected void dispatchDraw(Canvas canvas) {
+            if (neighbor != null && inAlpha > 0.004f && dir != 0) {
+                float off = dragX + (dir == 1 ? getWidth() : -getWidth());
+                bmpPaint.setAlpha(Math.max(0, Math.min(255, Math.round(255f * inAlpha))));
+                canvas.drawBitmap(neighbor, off, 0, bmpPaint);
+            }
+            super.dispatchDraw(canvas);
+        }
     }
 
     /* ==================== 宜忌 ==================== */
